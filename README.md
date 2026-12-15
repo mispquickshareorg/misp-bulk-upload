@@ -85,7 +85,7 @@ See [templates/ddos_event_template.csv](templates/ddos_event_template.csv) for t
 - Domains and file hashes have no column of their own; put them in `annotation_text`.
 - UTF-8 files saved by Excel (with a BOM) are accepted.
 - Column names are matched case-insensitively with spaces trimmed (`Event_Type` works). A column that looks like a type or technique column but is not exactly `event_type` or `techniques` (for example `type` or `Event Type`) stops the file with an error, so Artex rows are never uploaded as DDoS by mistake. Other unknown columns are ignored.
-- A row with more filled cells than the header has columns is rejected (empty trailing cells are fine). A short row counts its missing cells as empty.
+- A row with more filled cells than the header has columns, or with a value under a header column that has no name (for example after trailing commas in the header), is rejected (empty cells there are fine). A short row counts its missing cells as empty.
 - Errors are reported with the row number (unknown event type, unknown technique, techniques on a DDoS row).
 
 **Templates and samples** (in [templates/](templates/)):

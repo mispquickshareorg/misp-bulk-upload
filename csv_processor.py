@@ -17,6 +17,11 @@ class CSVValidationError(Exception):
     pass
 
 
+# Internal name given to header columns whose name is empty (e.g. trailing
+# commas Excel adds to the header row), numbered so their values stay distinct.
+EMPTY_HEADER_PREFIX = "\x00empty-column-"
+
+
 class DDoSEventValidator:
     REQUIRED_FIELDS = ["date", "event_name", "attacker_ips", "annotation_text"]
 
@@ -85,6 +90,18 @@ class DDoSEventValidator:
             errors.append(
                 f"Row {row_number}: More cells than header columns (extra values: {', '.join(extra_cells)}). "
                 f"Add the missing column(s) to the header"
+            )
+
+        # Values under a header column with no name are never dropped silently either
+        unnamed_cells = [
+            v.strip() for k, v in row.items()
+            if k is not None and (k == "" or k.startswith(EMPTY_HEADER_PREFIX)) and v and v.strip()
+        ]
+        if unnamed_cells:
+            errors.append(
+                f"Row {row_number}: Values under a column with no header name "
+                f"(extra values: {', '.join(unnamed_cells)}). "
+                f"Add the missing column name(s) to the header"
             )
 
         for field in self.REQUIRED_FIELDS:
@@ -217,7 +234,12 @@ class CSVProcessor:
         unknown = [o for o, n in zip(fieldnames, normalized) if n and n not in known]
         if unknown:
             logger.warning("Ignoring unknown CSV column(s): %s", ", ".join(unknown))
-        return normalized
+        # Unique internal names for empty header names, so validate_row sees
+        # every value under them (duplicate "" keys would collapse)
+        return [
+            name if name else f"{EMPTY_HEADER_PREFIX}{position}"
+            for position, name in enumerate(normalized, start=1)
+        ]
 
     def process_csv(self, filepath: str, skip_invalid: bool = False) -> Dict[str, Any]:
         path = self._validate_file(filepath)
