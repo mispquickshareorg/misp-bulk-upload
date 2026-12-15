@@ -1,4 +1,4 @@
-"""Bulk upload handler for processing CSV files with multiple DDoS events."""
+"""Bulk upload handler for processing CSV files with multiple DDoS and Artex events."""
 
 import logging
 import time
@@ -7,9 +7,12 @@ from typing import Any, Dict, List, Optional
 
 from rich.console import Console
 from rich.progress import BarColumn, Progress, SpinnerColumn, TextColumn, TimeElapsedColumn
+from rich.markup import escape
 from rich.table import Table
 
-from misp_client import MISPClient, MISPClientError, MISPConnectionError, MISPValidationError
+from misp_client import (
+    EVENT_TYPES, MISPClient, MISPClientError, MISPConnectionError, MISPTagCheckError, MISPValidationError,
+)
 from csv_processor import CSVProcessor, CSVValidationError
 
 logger = logging.getLogger(__name__)
@@ -23,6 +26,14 @@ def _show_template_info():
     console.print("  [cyan]event_name[/cyan]       - Event title (max 255 chars)")
     console.print("  [cyan]attacker_ips[/cyan]     - Attacker source IPs (semicolon-separated)")
     console.print("  [cyan]annotation_text[/cyan]  - Detailed description of the attack\n")
+    console.print("[bold]Event type fields:[/bold]")
+    console.print("  [cyan]event_type[/cyan]       - [green]ddos[/green] or [green]artex[/green] (default: ddos when blank)")
+    console.print("  [cyan]techniques[/cyan]       - Artex only, semicolon-separated (key or MITRE T-ID):")
+    console.print("      [green]scanning[/green] / T1595 - Active Scanning")
+    console.print("      [green]exploitation[/green] / T1190 - Exploit Public-Facing Application")
+    console.print("      [green]brute-force[/green] / T1110 - Brute Force")
+    console.print("[dim]  Artex events get the fixed tag misp-galaxy:tool=\"ARTEX\" automatically.[/dim]")
+    console.print("[dim]  Put domains and hashes in annotation_text.[/dim]\n")
     console.print("[bold]Optional fields:[/bold]")
     console.print("  [cyan]tlp[/cyan]              - clear | green (default) | amber | red")
     console.print("  [cyan]destination_ips[/cyan]  - Target IPs (semicolon-separated)")
@@ -33,10 +44,11 @@ def _show_template_info():
     console.print("  [cyan]jarm[/cyan]             - 62-char hex")
     console.print("  [cyan]hassh[/cyan], [cyan]hasshserver[/cyan] - 32-char MD5 hash\n")
     console.print("[bold]Example row:[/bold]")
-    console.print("[dim]2025-10-28,DDoS Botnet Attack,green,203.0.113.10;203.0.113.11,,,Large-scale DDoS from botnet[/dim]\n")
-    template_path = Path("templates/ddos_event_template.csv")
-    if template_path.exists():
-        console.print(f"[green]Template file:[/green] {template_path.resolve()}")
+    console.print("[dim]2026-03-03,Artex Port Scanning Campaign,artex,scanning,green,198.51.100.20,,,Wide port sweep across the perimeter[/dim]\n")
+    for name in ("ddos_event_template.csv", "artex_event_template.csv"):
+        template_path = Path("templates") / name
+        if template_path.exists():
+            console.print(f"[green]Template file:[/green] {template_path.resolve()}")
 
 
 def validate_csv(filepath: str, skip_invalid: bool = False) -> Dict[str, Any]:
@@ -72,6 +84,7 @@ def upload_events(misp_client: MISPClient, events: List[Dict[str, Any]], continu
     total = len(events)
     successful = []
     failed = []
+    tags_incomplete = []  # created in MISP but tags missing: neither successful nor failed
     start = time.time()
 
     console.print(f"\n[cyan]Uploading {total} event(s) to MISP...[/cyan]\n")
@@ -90,8 +103,13 @@ def upload_events(misp_client: MISPClient, events: List[Dict[str, Any]], continu
             name = event_data.get("event_name", f"Event {idx}")
             progress.update(task, description=f"[cyan]Uploading: {name[:50]}")
             try:
-                result = misp_client.create_ddos_event(**event_data)
-                successful.append({"event_name": name, "event_id": result["event_id"], "event_uuid": result["event_uuid"], "url": result["url"]})
+                result = misp_client.create_event(**event_data)
+                successful.append({"event_name": name, "event_id": result["event_id"], "event_uuid": result["event_uuid"], "url": result["url"], "event_type": result.get("event_type", "ddos")})
+            except MISPTagCheckError as e:
+                tags_incomplete.append({"event_name": name, "event_id": e.event_id, "url": e.url, "missing": list(e.missing), "error": str(e), "index": idx})
+                if not continue_on_error:
+                    progress.update(task, completed=total)
+                    break
             except (MISPValidationError, MISPConnectionError, MISPClientError) as e:
                 failed.append({"event_name": name, "error": str(e), "index": idx})
                 if not continue_on_error:
@@ -105,7 +123,7 @@ def upload_events(misp_client: MISPClient, events: List[Dict[str, Any]], continu
             finally:
                 progress.advance(task)
 
-    return {"total": total, "successful": successful, "failed": failed, "duration": time.time() - start}
+    return {"total": total, "successful": successful, "failed": failed, "tags_incomplete": tags_incomplete, "duration": time.time() - start}
 
 
 def display_results(results: Dict[str, Any]) -> None:
@@ -116,6 +134,8 @@ def display_results(results: Dict[str, Any]) -> None:
     summary.add_column("Value", justify="right")
     summary.add_row("Total", str(results["total"]))
     summary.add_row("Successful", f"[green]{len(results['successful'])}[/green]")
+    tags_incomplete = results.get("tags_incomplete") or []
+    summary.add_row("Created, tags incomplete", f"[yellow]{len(tags_incomplete)}[/yellow]")
     summary.add_row("Failed", f"[red]{len(results['failed'])}[/red]")
     summary.add_row("Duration", f"{results['duration']:.2f}s")
     console.print(summary)
@@ -124,13 +144,29 @@ def display_results(results: Dict[str, Any]) -> None:
         console.print("\n[bold green]Created events:[/bold green]\n")
         t = Table(show_header=True, header_style="bold green")
         t.add_column("Event Name", style="green")
+        t.add_column("Type", style="magenta")
         t.add_column("ID", justify="right", style="cyan")
         t.add_column("UUID", style="dim")
         for ev in results["successful"][:20]:
-            t.add_row(ev["event_name"][:50], str(ev["event_id"]), ev["event_uuid"][:8] + "...")
+            label = EVENT_TYPES.get(ev["event_type"], {}).get("label", ev["event_type"])
+            t.add_row(ev["event_name"][:50], label, str(ev["event_id"]), ev["event_uuid"][:8] + "...")
         if len(results["successful"]) > 20:
-            t.add_row(f"... and {len(results['successful']) - 20} more", "", "")
+            t.add_row(f"... and {len(results['successful']) - 20} more", "", "", "")
         console.print(t)
+
+    if tags_incomplete:
+        console.print("\n[bold yellow]Created, tags incomplete:[/bold yellow]\n")
+        console.print("[yellow]These events exist as drafts - fix tags in MISP, do NOT re-upload these rows.[/yellow]\n")
+        t = Table(show_header=True, header_style="bold yellow")
+        t.add_column("Event Name", style="yellow", overflow="fold")
+        t.add_column("ID", justify="right", style="cyan")
+        t.add_column("URL", style="cyan", overflow="fold")
+        t.add_column("Missing Tags", style="red", overflow="fold")
+        for ev in tags_incomplete:
+            t.add_row(escape(str(ev["event_name"])), escape(str(ev["event_id"])), escape(str(ev["url"])), escape("\n".join(ev["missing"])))
+        console.print(t)
+        for ev in tags_incomplete:  # plain lines so long URLs can be copied
+            console.print(f"  Event {escape(str(ev['event_id']))}: {escape(str(ev['url']))}", soft_wrap=True)
 
     if results["failed"]:
         console.print("\n[bold red]Failed events:[/bold red]\n")
@@ -169,10 +205,12 @@ def run(
         upload_results = upload_events(misp_client, result["valid_events"], continue_on_error=continue_on_error)
         display_results(upload_results)
 
-        if not upload_results["failed"]:
-            console.print(f"\n[bold green]All {len(upload_results['successful'])} events uploaded successfully![/bold green]")
-        elif upload_results["successful"]:
-            console.print(f"\n[bold yellow]{len(upload_results['successful'])} uploaded, {len(upload_results['failed'])} failed.[/bold yellow]")
+        n_ok, n_failed = len(upload_results["successful"]), len(upload_results["failed"])
+        n_incomplete = len(upload_results["tags_incomplete"])
+        if not n_failed and not n_incomplete:
+            console.print(f"\n[bold green]All {n_ok} events uploaded successfully![/bold green]")
+        elif n_ok or n_incomplete:
+            console.print(f"\n[bold yellow]{n_ok} uploaded, {n_incomplete} created with tags incomplete, {n_failed} failed.[/bold yellow]")
         else:
             console.print("\n[bold red]All events failed to upload.[/bold red]")
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Bulk upload DDoS events to MISP from a CSV file."""
+"""Bulk upload DDoS and Artex events to MISP from a CSV file."""
 
 import sys
 import os
@@ -57,10 +57,10 @@ def main(
     env_file: Optional[str],
     debug: bool,
 ):
-    """Bulk upload DDoS events to MISP from a CSV file.
+    """Bulk upload DDoS and Artex events to MISP from a CSV file.
 
     \b
-    CSV_FILE  Path to the CSV file containing DDoS events.
+    CSV_FILE  Path to the CSV file containing DDoS and Artex events.
 
     \b
     Examples:
@@ -108,7 +108,7 @@ def main(
 
     if not result:
         sys.exit(1)
-    if isinstance(result, dict) and result.get("failed"):
+    if isinstance(result, dict) and (result.get("failed") or result.get("tags_incomplete")):
         sys.exit(1)
     sys.exit(0)
 

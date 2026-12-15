@@ -1,4 +1,4 @@
-"""CSV validator and processor for bulk MISP DDoS event uploads."""
+"""CSV validator and processor for bulk MISP DDoS and Artex event uploads."""
 
 import csv
 import logging
@@ -8,6 +8,8 @@ from io import StringIO
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+from misp_client import MISPValidationError, normalize_event_type, normalize_techniques
+
 logger = logging.getLogger(__name__)
 
 
@@ -15,10 +17,16 @@ class CSVValidationError(Exception):
     pass
 
 
+# Internal name given to header columns whose name is empty (e.g. trailing
+# commas Excel adds to the header row), numbered so their values stay distinct.
+EMPTY_HEADER_PREFIX = "\x00empty-column-"
+
+
 class DDoSEventValidator:
     REQUIRED_FIELDS = ["date", "event_name", "attacker_ips", "annotation_text"]
 
     OPTIONAL_FIELDS = [
+        "event_type", "techniques",
         "tlp", "destination_ips", "destination_ports",
         "ja3", "ja3s", "ja4", "ja4s", "ja4h", "ja4x",
         "ja4t", "ja4ts", "ja4ssh", "jarm", "hassh", "hasshserver",
@@ -76,6 +84,26 @@ class DDoSEventValidator:
     def validate_row(self, row: Dict[str, str], row_number: int) -> Dict[str, Any]:
         errors = []
 
+        # Cells beyond the header are never dropped silently; trailing empty cells are fine.
+        extra_cells = [c.strip() for c in (row.get(None) or []) if c and c.strip()]
+        if extra_cells:
+            errors.append(
+                f"Row {row_number}: More cells than header columns (extra values: {', '.join(extra_cells)}). "
+                f"Add the missing column(s) to the header"
+            )
+
+        # Values under a header column with no name are never dropped silently either
+        unnamed_cells = [
+            v.strip() for k, v in row.items()
+            if k is not None and (k == "" or k.startswith(EMPTY_HEADER_PREFIX)) and v and v.strip()
+        ]
+        if unnamed_cells:
+            errors.append(
+                f"Row {row_number}: Values under a column with no header name "
+                f"(extra values: {', '.join(unnamed_cells)}). "
+                f"Add the missing column name(s) to the header"
+            )
+
         for field in self.REQUIRED_FIELDS:
             if field not in row or not row[field].strip():
                 errors.append(f"Row {row_number}: Missing required field '{field}'")
@@ -126,6 +154,15 @@ class DDoSEventValidator:
         if tlp and tlp not in self.VALID_TLP_LEVELS:
             errors.append(f"Row {row_number}: Invalid TLP '{tlp}'. Must be one of {self.VALID_TLP_LEVELS}")
 
+        event_type = "ddos"
+        techniques = None
+        try:
+            event_type = normalize_event_type(row.get("event_type"))
+            technique_items = [t for t in (row.get("techniques") or "").split(";") if t.strip()]
+            techniques = normalize_techniques(event_type, technique_items) or None
+        except MISPValidationError as e:
+            errors.append(f"Row {row_number}: {e}")
+
         if errors:
             raise CSVValidationError("\n".join(errors))
 
@@ -154,11 +191,14 @@ class DDoSEventValidator:
             "annotation_text": annotation_text,
             "tlp": tlp if tlp else "green",
             "tls_fingerprints": tls_fingerprints if tls_fingerprints else None,
+            "event_type": event_type,
+            "techniques": techniques,
         }
 
 
 class CSVProcessor:
     MAX_FILE_SIZE_BYTES = 10 * 1024 * 1024  # 10 MB
+    TYPE_COLUMNS = ("event_type", "techniques")
 
     def __init__(self):
         self.validator = DDoSEventValidator()
@@ -178,6 +218,29 @@ class CSVProcessor:
             raise ValueError(f"File is empty: {path}")
         return path
 
+    def _normalize_header(self, fieldnames: List[str]) -> List[str]:
+        """Trim and lower-case header names; reject look-alikes of event_type/techniques and duplicates of them."""
+        normalized = [(name or "").strip().lower() for name in fieldnames]
+        for original, name in zip(fieldnames, normalized):
+            if ("type" in name or "technique" in name) and name not in self.TYPE_COLUMNS:
+                raise CSVValidationError(
+                    f"CSV column '{original}' is not recognised. Use 'event_type' "
+                    f"for the event type and 'techniques' for techniques"
+                )
+        for column in self.TYPE_COLUMNS:
+            if normalized.count(column) > 1:
+                raise CSVValidationError(f"CSV has more than one '{column}' column")
+        known = set(DDoSEventValidator.REQUIRED_FIELDS + DDoSEventValidator.OPTIONAL_FIELDS)
+        unknown = [o for o, n in zip(fieldnames, normalized) if n and n not in known]
+        if unknown:
+            logger.warning("Ignoring unknown CSV column(s): %s", ", ".join(unknown))
+        # Unique internal names for empty header names, so validate_row sees
+        # every value under them (duplicate "" keys would collapse)
+        return [
+            name if name else f"{EMPTY_HEADER_PREFIX}{position}"
+            for position, name in enumerate(normalized, start=1)
+        ]
+
     def process_csv(self, filepath: str, skip_invalid: bool = False) -> Dict[str, Any]:
         path = self._validate_file(filepath)
         valid_events = []
@@ -185,13 +248,15 @@ class CSVProcessor:
         total_rows = 0
 
         try:
-            with open(path, "r", encoding="utf-8", newline="") as f:
+            with open(path, "r", encoding="utf-8-sig", newline="") as f:
                 lines = [line for line in f if line.strip() and not line.strip().startswith("#")]
 
-            reader = csv.DictReader(StringIO("".join(lines)))
+            # restval="": short rows get empty cells (reported as missing fields)
+            reader = csv.DictReader(StringIO("".join(lines)), restval="")
 
             if not reader.fieldnames:
                 raise CSVValidationError("CSV file has no headers")
+            reader.fieldnames = self._normalize_header(reader.fieldnames)
 
             missing = set(self.validator.REQUIRED_FIELDS) - set(reader.fieldnames)
             if missing:
