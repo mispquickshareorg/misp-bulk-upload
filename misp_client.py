@@ -1,9 +1,9 @@
-"""MISP client for creating DDoS events."""
+"""MISP client for creating DDoS and Artex events."""
 
 import logging
 import time
 from functools import wraps
-from typing import Any, Dict, List, Optional, Tuple, Callable
+from typing import Any, Dict, Iterable, List, Optional, Tuple, Callable
 
 import requests
 from urllib3.util.retry import Retry
@@ -23,6 +23,67 @@ class MISPConnectionError(MISPClientError):
 
 class MISPValidationError(MISPClientError):
     pass
+
+# Event types supported by create_event: fixed galaxy tags plus optional technique tags.
+EVENT_TYPES: Dict[str, Dict[str, Any]] = {
+    "ddos": {
+        "label": "DDoS",
+        "fixed_tags": ['misp-galaxy:mitre-attack-pattern="Network Denial of Service - T1498"'],
+        "techniques": {},
+    },
+    "artex": {
+        "label": "Artex",
+        "fixed_tags": ['misp-galaxy:tool="ARTEX"'],
+        "techniques": {
+            "scanning": 'misp-galaxy:mitre-attack-pattern="Active Scanning - T1595"',
+            "exploitation": 'misp-galaxy:mitre-attack-pattern="Exploit Public-Facing Application - T1190"',
+            "brute-force": 'misp-galaxy:mitre-attack-pattern="Brute Force - T1110"',
+        },
+    },
+}
+
+# MITRE technique IDs accepted as aliases for the technique keys
+TECHNIQUE_ALIASES: Dict[str, str] = {
+    "t1595": "scanning",
+    "t1190": "exploitation",
+    "t1110": "brute-force",
+}
+
+
+def normalize_event_type(value: Optional[str]) -> str:
+    """Return the canonical event type; blank or None means ``ddos``."""
+    cleaned = (value or "").strip().lower()
+    if not cleaned:
+        return "ddos"
+    if cleaned not in EVENT_TYPES:
+        raise MISPValidationError(
+            f"Unknown event type '{value.strip()}'. Must be one of: {', '.join(EVENT_TYPES)}"
+        )
+    return cleaned
+
+
+def normalize_techniques(event_type: str, techniques: Optional[Iterable[str]]) -> List[str]:
+    """Return technique keys: keys or T-IDs, case-insensitive, empties dropped, duplicates collapsed in first-seen order."""
+    pieces = [str(t).strip().lower() for t in (techniques or [])]
+    pieces = [p for p in pieces if p]
+    if not pieces:
+        return []
+
+    valid = EVENT_TYPES[event_type]["techniques"]
+    if not valid:
+        raise MISPValidationError("Techniques are only allowed for Artex events")
+
+    result: List[str] = []
+    for piece in pieces:
+        key = TECHNIQUE_ALIASES.get(piece, piece)
+        if key not in valid:
+            aliases = ", ".join(a.upper() for a in TECHNIQUE_ALIASES)
+            raise MISPValidationError(
+                f"Unknown technique '{piece}'. Must be one of: {', '.join(valid)} ({aliases})"
+            )
+        if key not in result:
+            result.append(key)
+    return result
 
 
 def _retry(max_attempts=3, backoff=2.0, exceptions=(requests.RequestException, PyMISPError)):
@@ -44,7 +105,6 @@ def _retry(max_attempts=3, backoff=2.0, exceptions=(requests.RequestException, P
 
 class MISPClient:
     LOCAL_WORKFLOW_TAG = 'workflow:state="draft"'
-    MITRE_GALAXY_CLUSTER = 'misp-galaxy:mitre-attack-pattern="Network Denial of Service - T1498"'
     VALID_TLP_LEVELS = ["clear", "green", "amber", "red"]
 
     _TEMPLATE_META = {
@@ -134,7 +194,6 @@ class MISPClient:
             return bool(re.match(r'^[a-fA-F0-9]{32}$', fp_value))
         return bool(re.match(r'^[a-zA-Z0-9_\-:]+$', fp_value))
 
-    @_retry(max_attempts=3)
     def create_ddos_event(
         self,
         event_name: str,
@@ -146,6 +205,37 @@ class MISPClient:
         tlp: str = "green",
         tls_fingerprints: Optional[Dict[str, List[str]]] = None,
     ) -> Dict[str, Any]:
+        """Create a DDoS event (see create_event)."""
+        return self.create_event(
+            event_name=event_name,
+            event_date=event_date,
+            attacker_ips=attacker_ips,
+            destination_ips=destination_ips,
+            destination_ports=destination_ports,
+            annotation_text=annotation_text,
+            tlp=tlp,
+            tls_fingerprints=tls_fingerprints,
+            event_type="ddos",
+        )
+
+    @_retry(max_attempts=3)
+    def create_event(
+        self,
+        event_name: str,
+        event_date: str,
+        attacker_ips: List[str],
+        destination_ips: Optional[List[str]] = None,
+        destination_ports: Optional[List[int]] = None,
+        annotation_text: str = "",
+        tlp: str = "green",
+        tls_fingerprints: Optional[Dict[str, List[str]]] = None,
+        event_type: str = "ddos",
+        techniques: Optional[List[str]] = None,
+    ) -> Dict[str, Any]:
+        event_type = normalize_event_type(event_type)
+        technique_keys = normalize_techniques(event_type, techniques)
+        type_config = EVENT_TYPES[event_type]
+
         if not event_name or not event_name.strip():
             raise MISPValidationError("Event name must not be empty")
         if not event_date or not event_date.strip():
@@ -179,7 +269,10 @@ class MISPClient:
             event.info = event_name
             event.date = event_date
             event.add_tag(f"tlp:{tlp_lower}")
-            event.add_tag(self.MITRE_GALAXY_CLUSTER)
+            expected_tags = list(type_config["fixed_tags"])
+            expected_tags += [type_config["techniques"][k] for k in technique_keys]
+            for galaxy_tag in expected_tags:
+                event.add_tag(galaxy_tag)
             event.add_tag(self.LOCAL_WORKFLOW_TAG)
 
             if annotation_text:
@@ -232,14 +325,8 @@ class MISPClient:
                             event.add_attribute(**attr.to_dict())
 
             response = self.client.add_event(event, pythonify=True)
-
-            return {
-                "success": True,
-                "event_id": response.id,
-                "event_uuid": response.uuid,
-                "event_name": event_name,
-                "url": f"{self.url}/events/view/{response.id}",
-            }
+            event_id = response.id
+            event_uuid = response.uuid
 
         except PyMISPError as e:
             raise MISPConnectionError(f"Failed to create event: {e}") from e
@@ -247,3 +334,26 @@ class MISPClient:
             raise
         except Exception as e:
             raise MISPClientError(f"Unexpected error: {e}") from e
+
+        # Outside the try/except so the error is neither re-wrapped nor retried.
+        event_url = f"{self.url}/events/view/{event_id}"
+        present = {t.name for t in (getattr(response, "tags", None) or [])}
+        for galaxy in (getattr(response, "galaxies", None) or []):
+            for cluster in (getattr(galaxy, "clusters", None) or []):
+                present.add(getattr(cluster, "tag_name", None))
+        missing = [t for t in expected_tags if t not in present]
+        if missing:
+            raise MISPValidationError(
+                f"Event {event_id} was created as a draft ({event_url}) but MISP "
+                f"did not apply tag(s): {missing}. Update galaxies on the MISP "
+                f"server and check the API user has tagger rights."
+            )
+
+        return {
+            "success": True,
+            "event_id": event_id,
+            "event_uuid": event_uuid,
+            "event_name": event_name,
+            "event_type": event_type,
+            "url": event_url,
+        }

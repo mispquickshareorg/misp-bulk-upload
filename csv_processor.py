@@ -1,4 +1,4 @@
-"""CSV validator and processor for bulk MISP DDoS event uploads."""
+"""CSV validator and processor for bulk MISP DDoS and Artex event uploads."""
 
 import csv
 import logging
@@ -7,6 +7,8 @@ from datetime import datetime
 from io import StringIO
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+
+from misp_client import MISPValidationError, normalize_event_type, normalize_techniques
 
 logger = logging.getLogger(__name__)
 
@@ -19,6 +21,7 @@ class DDoSEventValidator:
     REQUIRED_FIELDS = ["date", "event_name", "attacker_ips", "annotation_text"]
 
     OPTIONAL_FIELDS = [
+        "event_type", "techniques",
         "tlp", "destination_ips", "destination_ports",
         "ja3", "ja3s", "ja4", "ja4s", "ja4h", "ja4x",
         "ja4t", "ja4ts", "ja4ssh", "jarm", "hassh", "hasshserver",
@@ -126,6 +129,15 @@ class DDoSEventValidator:
         if tlp and tlp not in self.VALID_TLP_LEVELS:
             errors.append(f"Row {row_number}: Invalid TLP '{tlp}'. Must be one of {self.VALID_TLP_LEVELS}")
 
+        event_type = "ddos"
+        techniques = None
+        try:
+            event_type = normalize_event_type(row.get("event_type"))
+            technique_items = [t for t in (row.get("techniques") or "").split(";") if t.strip()]
+            techniques = normalize_techniques(event_type, technique_items) or None
+        except MISPValidationError as e:
+            errors.append(f"Row {row_number}: {e}")
+
         if errors:
             raise CSVValidationError("\n".join(errors))
 
@@ -154,6 +166,8 @@ class DDoSEventValidator:
             "annotation_text": annotation_text,
             "tlp": tlp if tlp else "green",
             "tls_fingerprints": tls_fingerprints if tls_fingerprints else None,
+            "event_type": event_type,
+            "techniques": techniques,
         }
 
 
@@ -185,7 +199,7 @@ class CSVProcessor:
         total_rows = 0
 
         try:
-            with open(path, "r", encoding="utf-8", newline="") as f:
+            with open(path, "r", encoding="utf-8-sig", newline="") as f:
                 lines = [line for line in f if line.strip() and not line.strip().startswith("#")]
 
             reader = csv.DictReader(StringIO("".join(lines)))
