@@ -108,7 +108,7 @@ def main(
 
     if not result:
         sys.exit(1)
-    if isinstance(result, dict) and result.get("failed"):
+    if isinstance(result, dict) and (result.get("failed") or result.get("tags_incomplete")):
         sys.exit(1)
     sys.exit(0)
 

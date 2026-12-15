@@ -24,6 +24,16 @@ class MISPConnectionError(MISPClientError):
 class MISPValidationError(MISPClientError):
     pass
 
+
+class MISPTagCheckError(MISPValidationError):
+    """Event created, but MISP did not attach every expected galaxy tag. Fix it in MISP; do not re-upload."""
+
+    def __init__(self, message: str, event_id: Any = None, url: str = "", missing: Optional[List[str]] = None):
+        super().__init__(message)
+        self.event_id = event_id
+        self.url = url
+        self.missing = list(missing or [])
+
 # Event types supported by create_event: fixed galaxy tags plus optional technique tags.
 EVENT_TYPES: Dict[str, Dict[str, Any]] = {
     "ddos": {
@@ -64,6 +74,8 @@ def normalize_event_type(value: Optional[str]) -> str:
 
 def normalize_techniques(event_type: str, techniques: Optional[Iterable[str]]) -> List[str]:
     """Return technique keys: keys or T-IDs, case-insensitive, empties dropped, duplicates collapsed in first-seen order."""
+    if isinstance(techniques, str):
+        techniques = [techniques]
     pieces = [str(t).strip().lower() for t in (techniques or [])]
     pieces = [p for p in pieces if p]
     if not pieces:
@@ -84,6 +96,16 @@ def normalize_techniques(event_type: str, techniques: Optional[Iterable[str]]) -
         if key not in result:
             result.append(key)
     return result
+
+
+def missing_tags(expected: Iterable[str], event: Any) -> List[str]:
+    """Expected tags not on the event. misp-galaxy: tags count only as resolved galaxy clusters, not as plain tags."""
+    clusters = set()
+    for galaxy in (getattr(event, "galaxies", None) or []):
+        for cluster in (getattr(galaxy, "clusters", None) or []):
+            clusters.add(getattr(cluster, "tag_name", None))
+    tags = {getattr(t, "name", None) for t in (getattr(event, "tags", None) or [])}
+    return [t for t in expected if t not in (clusters if t.startswith("misp-galaxy:") else tags)]
 
 
 def _retry(max_attempts=3, backoff=2.0, exceptions=(requests.RequestException, PyMISPError)):
@@ -337,16 +359,14 @@ class MISPClient:
 
         # Outside the try/except so the error is neither re-wrapped nor retried.
         event_url = f"{self.url}/events/view/{event_id}"
-        present = {t.name for t in (getattr(response, "tags", None) or [])}
-        for galaxy in (getattr(response, "galaxies", None) or []):
-            for cluster in (getattr(galaxy, "clusters", None) or []):
-                present.add(getattr(cluster, "tag_name", None))
-        missing = [t for t in expected_tags if t not in present]
+        missing = self._check_tags(event_id, expected_tags, response)
         if missing:
-            raise MISPValidationError(
+            raise MISPTagCheckError(
                 f"Event {event_id} was created as a draft ({event_url}) but MISP "
-                f"did not apply tag(s): {missing}. Update galaxies on the MISP "
-                f"server and check the API user has tagger rights."
+                f"did not apply tag(s) as galaxy clusters: {missing}. Update "
+                f"galaxies on the MISP server and check the API user has tagger "
+                f"rights, then fix the tags in MISP. Do not upload this event again.",
+                event_id=event_id, url=event_url, missing=missing,
             )
 
         return {
@@ -357,3 +377,16 @@ class MISPClient:
             "event_type": event_type,
             "url": event_url,
         }
+
+    def _check_tags(self, event_id: Any, expected: List[str], response: Any) -> List[str]:
+        """Missing tags on the add_event reply; if any, re-read the event once (no retry, never raises)."""
+        missing = missing_tags(expected, response)
+        if not missing:
+            return missing
+        logger.info("Tag check: re-reading event %s from MISP", event_id)
+        try:
+            stored = self.client.get_event(event_id, pythonify=True)
+        except Exception as e:
+            logger.warning(f"Tag check: could not re-read event {event_id}: {e}")
+            return missing
+        return missing_tags(expected, stored)

@@ -32,7 +32,7 @@ Artex techniques (semicolon-separated; the key or the T-ID both work, case-insen
 | `exploitation` | `T1190` | `misp-galaxy:mitre-attack-pattern="Exploit Public-Facing Application - T1190"` |
 | `brute-force` | `T1110` | `misp-galaxy:mitre-attack-pattern="Brute Force - T1110"` |
 
-Techniques are optional. After upload the tool checks that MISP really attached every expected tag. If one is missing (for example the server's galaxies are out of date, or the API user cannot tag), the event still exists as a draft and the tool reports an error naming the missing tags and the event URL.
+Techniques are optional. After upload the tool checks that MISP attached every expected tag **as a galaxy cluster** (a plain tag with the same name does not count); if the upload reply does not list the clusters, it reads the event back once. If a tag is missing (for example the server's galaxies are out of date, or the API user cannot tag), the event still exists as a draft. It is listed under **Created, tags incomplete** with its full URL and the missing tags, and is counted neither as created nor as failed. Fix the tags in MISP and **do not upload those rows again** (that would create duplicates).
 
 ## Why it's minimal
 
@@ -84,6 +84,8 @@ See [templates/ddos_event_template.csv](templates/ddos_event_template.csv) for t
 - `techniques` is for Artex rows only; a DDoS row with techniques is rejected.
 - Domains and file hashes have no column of their own; put them in `annotation_text`.
 - UTF-8 files saved by Excel (with a BOM) are accepted.
+- Column names are matched case-insensitively with spaces trimmed (`Event_Type` works). A column that looks like a type or technique column but is not exactly `event_type` or `techniques` (for example `type` or `Event Type`) stops the file with an error, so Artex rows are never uploaded as DDoS by mistake. Other unknown columns are ignored.
+- A row with more filled cells than the header has columns is rejected (empty trailing cells are fine). A short row counts its missing cells as empty.
 - Errors are reported with the row number (unknown event type, unknown technique, techniques on a DDoS row).
 
 **Templates and samples** (in [templates/](templates/)):
@@ -95,7 +97,7 @@ Example (DDoS row with a blank type, then Artex rows):
 
 ```csv
 date,event_name,event_type,techniques,tlp,attacker_ips,destination_ips,destination_ports,annotation_text
-2026-03-11,HTTP Flood on Login API,,,amber,198.51.100.80,10.0.1.5,443,Blank event_type means DDoS
+2026-03-11,HTTP Flood on Login API,,,amber,198.51.100.80,192.0.2.5,443,Blank event_type means DDoS
 2026-03-03,Artex Port Scanning Campaign,artex,scanning,green,198.51.100.20,,,Wide port sweep across the perimeter
 2026-03-05,Artex Exploit Attempt,Artex,T1190; T1110,amber,192.0.2.44,,,Exploit and password guessing using T-IDs
 ```
@@ -125,7 +127,7 @@ python main.py --template
 python main.py events.csv --env-file /path/to/.env
 ```
 
-The tool prints a validation summary, an upload progress bar, and a final report of created and failed events. It exits `0` only if all events upload successfully.
+The tool prints a validation summary, an upload progress bar, and a final report of created events, events created with tags incomplete, and failed events. It exits `0` only if all events upload successfully with all their tags.
 
 ## Security notes
 
